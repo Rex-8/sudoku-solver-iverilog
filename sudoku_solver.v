@@ -1,166 +1,238 @@
-// sudoku_solver.v - Main Sudoku Solver with Backtracking FSM
-module sudoku_solver (
-    input clk,
-    input reset,
-    input start_solve,
-    input [8:0] puzzle_in [80:0],  // Initial puzzle input (0 = empty cell)
-    output reg [8:0] solution_out [80:0],
+`timescale 1ns / 1ps
+
+module sudoku_solver(
+    input wire clk,
+    input wire reset,
+    input wire start,
+    output reg done,
     output reg solved,
-    output reg solving,
-    output reg [6:0] current_cell,
-    output reg [3:0] current_digit
+    // Flattened board input: 81 cells * 4 bits each = 324 bits
+    input wire [323:0] board_in_flat,
+    output reg [323:0] board_out_flat
 );
 
-    // FSM States
-    parameter IDLE = 3'b000,
-              INIT = 3'b001,
-              FIND_EMPTY = 3'b010,
-              TRY_DIGIT = 3'b011,
-              CHECK_VALID = 3'b100,
-              BACKTRACK = 3'b101,
-              DONE = 3'b110;
+    // Internal board storage as 1D array
+    reg [3:0] board [0:80]; // 81 cells (9x9)
 
-    reg [2:0] state, next_state;
-    reg [8:0] grid [80:0];
-    reg [6:0] empty_cells [80:0]; // Stack to track empty cells
-    reg [3:0] cell_digits [80:0]; // Current digit being tried for each empty cell
+    // State machine
+    parameter IDLE = 3'd0, INIT = 3'd1, FIND_EMPTY = 3'd2, TRY_VALUE = 3'd3, 
+              BACKTRACK = 3'd4, SOLVED_STATE = 3'd5, FAILED = 3'd6;
+    reg [2:0] state;
+
+    // Current position and value being tried
+    reg [6:0] current_pos; // 0 to 80 (9*9-1)
+    reg [3:0] current_val; // 1 to 9
+    reg [3:0] current_row, current_col;
+
+    // Stack for backtracking
+    reg [6:0] pos_stack [0:80];
+    reg [3:0] val_stack [0:80];
     reg [6:0] stack_ptr;
-    reg [3:0] digit;
-    reg valid_placement;
-    reg found_empty;
-    reg [6:0] next_empty_cell;
 
-    // Constraint checker instances
-    wire row_valid, col_valid, block_valid;
-    constraint_checker cc_inst (
-        .grid(grid),
-        .cell_pos(current_cell),
-        .digit(current_digit),
-        .row_valid(row_valid),
-        .col_valid(col_valid),
-        .block_valid(block_valid)
-    );
+    // Validation result
+    reg is_valid_placement;
 
-    // FSM State Register
+    // Temporary variables
+    integer temp_i;
+    reg [3:0] box_start_row, box_start_col;
+    reg [6:0] check_pos;
+
+    // Function to convert row,col to position
+    function [6:0] pos_from_rc;
+        input [3:0] row, col;
+        begin
+            pos_from_rc = row * 9 + col;
+        end
+    endfunction
+
+    // Function to get row from position
+    function [3:0] row_from_pos;
+        input [6:0] pos;
+        begin
+            row_from_pos = pos / 9;
+        end
+    endfunction
+
+    // Function to get col from position  
+    function [3:0] col_from_pos;
+        input [6:0] pos;
+        begin
+            col_from_pos = pos % 9;
+        end
+    endfunction
+
+    // Task to validate a placement
+    task validate_placement;
+        input [3:0] check_row;
+        input [3:0] check_col;  
+        input [3:0] check_val;
+        begin
+            is_valid_placement = 1;
+
+            // Check row
+            for (temp_i = 0; temp_i < 9 && is_valid_placement; temp_i = temp_i + 1) begin
+                check_pos = check_row * 9 + temp_i;
+                if (temp_i != check_col && board[check_pos] == check_val) begin
+                    is_valid_placement = 0;
+                end
+            end
+
+            // Check column  
+            for (temp_i = 0; temp_i < 9 && is_valid_placement; temp_i = temp_i + 1) begin
+                check_pos = temp_i * 9 + check_col;
+                if (temp_i != check_row && board[check_pos] == check_val) begin
+                    is_valid_placement = 0;
+                end
+            end
+
+            // Check 3x3 box
+            if (is_valid_placement) begin
+                box_start_row = (check_row / 3) * 3;
+                box_start_col = (check_col / 3) * 3;
+                for (temp_i = 0; temp_i < 9 && is_valid_placement; temp_i = temp_i + 1) begin
+                    check_pos = (box_start_row + temp_i/3) * 9 + (box_start_col + temp_i%3);
+                    if ((box_start_row + temp_i/3) != check_row || (box_start_col + temp_i%3) != check_col) begin
+                        if (board[check_pos] == check_val) begin
+                            is_valid_placement = 0;
+                        end
+                    end
+                end
+            end
+        end
+    endtask
+
+    // Task to copy flattened input to internal board
+    task copy_input;
+        integer i;
+        begin
+            for (i = 0; i < 81; i = i + 1) begin
+                board[i] = board_in_flat[i*4 +: 4]; // Extract 4 bits for each cell
+            end
+        end
+    endtask
+
+    // Task to copy internal board to flattened output
+    task copy_output;
+        integer i;
+        begin
+            board_out_flat = 324'b0; // Clear output
+            for (i = 0; i < 81; i = i + 1) begin
+                board_out_flat[i*4 +: 4] = board[i]; // Pack 4 bits for each cell
+            end
+        end
+    endtask
+
     always @(posedge clk or posedge reset) begin
-        if (reset)
+        if (reset) begin
             state <= IDLE;
-        else
-            state <= next_state;
-    end
+            done <= 0;
+            solved <= 0;
+            current_pos <= 0;
+            current_val <= 1;
+            stack_ptr <= 0;
+            board_out_flat <= 324'b0;
 
-    // FSM Next State Logic
-    always @(*) begin
-        case (state)
-            IDLE: next_state = start_solve ? INIT : IDLE;
-            
-            INIT: next_state = FIND_EMPTY;
-            
-            FIND_EMPTY: begin
-                if (found_empty)
-                    next_state = TRY_DIGIT;
-                else
-                    next_state = DONE;
+            // Clear internal board
+            for (temp_i = 0; temp_i < 81; temp_i = temp_i + 1) begin
+                board[temp_i] <= 0;
             end
-            
-            TRY_DIGIT: begin
-                if (current_digit <= 9)
-                    next_state = CHECK_VALID;
-                else
-                    next_state = BACKTRACK;
-            end
-            
-            CHECK_VALID: begin
-                if (valid_placement)
-                    next_state = FIND_EMPTY;
-                else
-                    next_state = TRY_DIGIT;
-            end
-            
-            BACKTRACK: begin
-                if (stack_ptr > 0)
-                    next_state = TRY_DIGIT;
-                else
-                    next_state = DONE; // No solution
-            end
-            
-            DONE: next_state = IDLE;
-            
-            default: next_state = IDLE;
-        endcase
-    end
-
-    // FSM Output Logic and Operations
-    always @(posedge clk) begin
-        case (state)
-            IDLE: begin
-                solved <= 0;
-                solving <= 0;
-                stack_ptr <= 0;
-                current_cell <= 0;
-                current_digit <= 1;
-            end
-            
-            INIT: begin
-                solving <= 1;
-                // Copy input puzzle to working grid
-                grid <= puzzle_in;
-                stack_ptr <= 0;
-                current_cell <= 0;
-            end
-            
-            FIND_EMPTY: begin
-                // Find next empty cell (value 0)
-                found_empty <= 0;
-                for (integer i = current_cell; i < 81; i = i + 1) begin
-                    if (grid[i] == 0 && !found_empty) begin
-                        next_empty_cell <= i;
-                        found_empty <= 1;
-                        current_cell <= i;
-                        current_digit <= 1;
-                        empty_cells[stack_ptr] <= i;
-                        cell_digits[stack_ptr] <= 1;
+        end
+        else begin
+            case (state)
+                IDLE: begin
+                    if (start) begin
+                        copy_input();
+                        current_pos <= 0;
+                        current_val <= 1;
+                        stack_ptr <= 0;
+                        state <= FIND_EMPTY;
+                        done <= 0;
+                        solved <= 0;
                     end
                 end
-            end
-            
-            TRY_DIGIT: begin
-                if (current_digit <= 9) begin
-                    // Try placing current digit
-                    grid[current_cell] <= current_digit;
-                end else begin
-                    // Exhausted all digits, need to backtrack
-                    grid[current_cell] <= 0; // Clear current cell
-                    if (stack_ptr > 0) begin
+
+                FIND_EMPTY: begin
+                    current_row <= current_pos / 9;
+                    current_col <= current_pos % 9;
+
+                    if (current_pos >= 81) begin
+                        // All cells filled - solved!
+                        copy_output();
+                        solved <= 1;
+                        done <= 1;
+                        state <= SOLVED_STATE;
+                    end
+                    else if (board[current_pos] != 0) begin
+                        // Cell already filled, move to next
+                        current_pos <= current_pos + 1;
+                        // Stay in FIND_EMPTY state
+                    end
+                    else begin
+                        // Found empty cell, try values
+                        current_val <= 1;
+                        current_row <= current_pos / 9;
+                        current_col <= current_pos % 9;
+                        state <= TRY_VALUE;
+                    end
+                end
+
+                TRY_VALUE: begin
+                    if (current_val > 9) begin
+                        // No valid value found, backtrack
+                        state <= BACKTRACK;
+                    end
+                    else begin
+                        validate_placement(current_row, current_col, current_val);
+                        if (is_valid_placement) begin
+                            // Valid placement found
+                            board[current_pos] <= current_val;
+                            pos_stack[stack_ptr] <= current_pos;
+                            val_stack[stack_ptr] <= current_val;
+                            stack_ptr <= stack_ptr + 1;
+                            current_pos <= current_pos + 1;
+                            state <= FIND_EMPTY;
+                        end
+                        else begin
+                            // Try next value
+                            current_val <= current_val + 1;
+                            // Stay in TRY_VALUE state
+                        end
+                    end
+                end
+
+                BACKTRACK: begin
+                    if (stack_ptr == 0) begin
+                        // No solution exists
+                        copy_output();
+                        solved <= 0;
+                        done <= 1;
+                        state <= FAILED;
+                    end
+                    else begin
+                        // Pop from stack
                         stack_ptr <= stack_ptr - 1;
-                        current_cell <= empty_cells[stack_ptr - 1];
-                        current_digit <= cell_digits[stack_ptr - 1] + 1;
-                        cell_digits[stack_ptr - 1] <= cell_digits[stack_ptr - 1] + 1;
+                        current_pos <= pos_stack[stack_ptr - 1];
+                        current_val <= val_stack[stack_ptr - 1] + 1;
+                        current_row <= pos_stack[stack_ptr - 1] / 9;
+                        current_col <= pos_stack[stack_ptr - 1] % 9;
+                        board[pos_stack[stack_ptr - 1]] <= 0; // Clear the cell
+                        state <= TRY_VALUE;
                     end
                 end
-            end
-            
-            CHECK_VALID: begin
-                valid_placement <= row_valid & col_valid & block_valid;
-                if (valid_placement) begin
-                    stack_ptr <= stack_ptr + 1;
-                    current_cell <= current_cell + 1;
-                end else begin
-                    current_digit <= current_digit + 1;
-                    grid[current_cell] <= 0; // Remove invalid placement
+
+                SOLVED_STATE: begin
+                    // Stay here until reset
                 end
-            end
-            
-            BACKTRACK: begin
-                // Handled in TRY_DIGIT state
-            end
-            
-            DONE: begin
-                solving <= 0;
-                solved <= found_empty ? 0 : 1; // If no empty cells found, puzzle is solved
-                solution_out <= grid;
-            end
-        endcase
+
+                FAILED: begin
+                    // Stay here until reset  
+                end
+
+                default: begin
+                    state <= IDLE;
+                end
+            endcase
+        end
     end
 
 endmodule
